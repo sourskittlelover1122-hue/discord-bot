@@ -330,6 +330,98 @@ class ReplyLogicTests(unittest.TestCase):
         self.assertEqual(module.find_voice_channel_by_name(guild, "vc 1").name, "VC 1")
         self.assertIsNone(module.find_voice_channel_by_name(guild, "missing channel"))
 
+    def test_autonomous_voice_join_skips_roll_when_no_humans_are_present(self):
+        guild = SimpleNamespace(
+            id=7001,
+            voice_channels=[
+                SimpleNamespace(members=[SimpleNamespace(bot=True)]),
+            ],
+        )
+        module.gupta_voice_autonomy_state[guild.id] = {
+            "next_join_roll": 100,
+            "last_leave_roll": 0,
+            "empty_since": None,
+        }
+        try:
+            with patch.object(module.random, "random") as random_roll:
+                asyncio.run(module.process_gupta_voice_autonomy_for_guild(guild, now=100))
+
+            random_roll.assert_not_called()
+            self.assertEqual(
+                module.gupta_voice_autonomy_state[guild.id]["next_join_roll"],
+                100 + module.VOICE_AUTONOMY_JOIN_INTERVAL_SECONDS,
+            )
+            self.assertNotIn(guild.id, module.gupta_voice_clients)
+        finally:
+            module.gupta_voice_autonomy_state.pop(guild.id, None)
+
+    def test_autonomous_voice_join_connects_to_an_occupied_channel_on_successful_roll(self):
+        voice_client = SimpleNamespace(channel=None)
+        channel = SimpleNamespace(members=[SimpleNamespace(bot=False)])
+
+        async def connect(**_kwargs):
+            voice_client.channel = channel
+            return voice_client
+
+        async def ensure_listening(_voice_client):
+            return True
+
+        channel.connect = connect
+        guild = SimpleNamespace(id=7002, voice_channels=[channel])
+        module.gupta_voice_autonomy_state[guild.id] = {
+            "next_join_roll": 100,
+            "last_leave_roll": 0,
+            "empty_since": None,
+        }
+        try:
+            with patch.object(module.random, "random", return_value=0), \
+                    patch.object(module.random, "choice", return_value=channel), \
+                    patch.object(module, "ensure_voice_receive_listening", new=ensure_listening):
+                asyncio.run(module.process_gupta_voice_autonomy_for_guild(guild, now=100))
+
+            self.assertIs(module.gupta_voice_clients[guild.id], voice_client)
+            self.assertEqual(
+                module.gupta_voice_autonomy_state[guild.id]["last_leave_roll"],
+                100,
+            )
+        finally:
+            module.gupta_voice_clients.pop(guild.id, None)
+            module.gupta_voice_autonomy_state.pop(guild.id, None)
+
+    def test_autonomous_voice_leave_waits_two_minutes_when_alone(self):
+        disconnected = []
+
+        async def disconnect(force=False):
+            disconnected.append(force)
+
+        voice_client = SimpleNamespace(
+            channel=SimpleNamespace(members=[SimpleNamespace(id=7003)]),
+            is_connected=lambda: True,
+            disconnect=disconnect,
+        )
+        guild = SimpleNamespace(id=7003, voice_channels=[])
+        module.client.user = SimpleNamespace(id=7003)
+        module.gupta_voice_clients[guild.id] = voice_client
+        module.gupta_voice_autonomy_state[guild.id] = {
+            "next_join_roll": 1000,
+            "last_leave_roll": 100,
+            "empty_since": 100,
+            "voice_client": voice_client,
+        }
+        try:
+            with patch.object(module, "stop_voice_processor"):
+                asyncio.run(module.process_gupta_voice_autonomy_for_guild(guild, now=219))
+                self.assertEqual(disconnected, [])
+
+                asyncio.run(module.process_gupta_voice_autonomy_for_guild(guild, now=220))
+
+            self.assertEqual(disconnected, [True])
+            self.assertNotIn(guild.id, module.gupta_voice_clients)
+        finally:
+            module.client.user = None
+            module.gupta_voice_clients.pop(guild.id, None)
+            module.gupta_voice_autonomy_state.pop(guild.id, None)
+
     def test_guptaspeak_letter_is_parsed(self):
         self.assertEqual(module.extract_gupta_speak_id("!GuptaSpeakF"), "f")
         self.assertEqual(module.extract_gupta_speak_id("!GuptaSpeak F"), "f")

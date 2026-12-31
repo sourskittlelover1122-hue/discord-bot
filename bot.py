@@ -144,8 +144,15 @@ gupta_message_counter = 0
 gupta_message_lookup = {}
 gupta_voice_clients = {}
 gupta_voice_processors = {}
+gupta_voice_autonomy_state = {}
+gupta_voice_autonomy_task_handle = None
 gupta_personality_overrides = {}
 gupta_global_personality_override = None
+
+VOICE_AUTONOMY_POLL_SECONDS = 15
+VOICE_AUTONOMY_JOIN_INTERVAL_SECONDS = 40 * 60
+VOICE_AUTONOMY_LEAVE_INTERVAL_SECONDS = 30 * 60
+VOICE_AUTONOMY_EMPTY_LEAVE_SECONDS = 2 * 60
 
 
 def set_gupta_personality_override(guild_id, text, duration_seconds=1800):
@@ -1206,6 +1213,120 @@ async def leave_voice_channel_for_message(message, target_name):
     return True
 
 
+def get_occupied_voice_channels(guild):
+    return [
+        channel
+        for channel in getattr(guild, "voice_channels", [])
+        if any(not getattr(member, "bot", False) for member in getattr(channel, "members", []))
+    ]
+
+
+async def process_gupta_voice_autonomy_for_guild(guild, now=None):
+    if now is None:
+        now = time.monotonic()
+
+    state = gupta_voice_autonomy_state.setdefault(
+        guild.id,
+        {
+            "next_join_roll": now + VOICE_AUTONOMY_JOIN_INTERVAL_SECONDS,
+            "last_leave_roll": now,
+            "empty_since": None,
+            "voice_client": None,
+        },
+    )
+    voice_client = gupta_voice_clients.get(guild.id)
+    if voice_client is not None and not getattr(voice_client, "is_connected", lambda: True)():
+        gupta_voice_clients.pop(guild.id, None)
+        stop_voice_processor(guild.id)
+        voice_client = None
+
+    if voice_client is None:
+        state["voice_client"] = None
+        if now < state["next_join_roll"]:
+            return
+
+        state["next_join_roll"] = now + VOICE_AUTONOMY_JOIN_INTERVAL_SECONDS
+        occupied_channels = get_occupied_voice_channels(guild)
+        if not occupied_channels or random.random() >= 0.5:
+            return
+
+        target_channel = random.choice(occupied_channels)
+        try:
+            voice_client = await target_channel.connect(
+                cls=VoiceRecvClient,
+                timeout=10.0,
+                reconnect=False,
+            )
+            gupta_voice_clients[guild.id] = voice_client
+            await ensure_voice_receive_listening(voice_client)
+            state["voice_client"] = voice_client
+            state["last_leave_roll"] = now
+            state["empty_since"] = None
+        except Exception as e:
+            print("Autonomous voice join error:", e)
+            if voice_client is not None:
+                try:
+                    await voice_client.disconnect(force=True)
+                except Exception as disconnect_error:
+                    print("Autonomous voice join cleanup error:", disconnect_error)
+                gupta_voice_clients.pop(guild.id, None)
+                stop_voice_processor(guild.id)
+        return
+
+    if state.get("voice_client") is not voice_client:
+        state["voice_client"] = voice_client
+        state["last_leave_roll"] = now
+        state["empty_since"] = None
+
+    channel = getattr(voice_client, "channel", None)
+    if channel is None:
+        return
+
+    bot_user_id = getattr(getattr(client, "user", None), "id", None)
+    other_members = [
+        member
+        for member in getattr(channel, "members", [])
+        if getattr(member, "id", None) != bot_user_id
+    ]
+    if not other_members:
+        if state["empty_since"] is None:
+            state["empty_since"] = now
+            should_leave = False
+        elif now - state["empty_since"] >= VOICE_AUTONOMY_EMPTY_LEAVE_SECONDS:
+            should_leave = True
+        else:
+            should_leave = False
+    else:
+        state["empty_since"] = None
+        if now - state["last_leave_roll"] >= VOICE_AUTONOMY_LEAVE_INTERVAL_SECONDS:
+            state["last_leave_roll"] = now
+            should_leave = random.random() < 0.5
+        else:
+            should_leave = False
+
+    if should_leave:
+        try:
+            await voice_client.disconnect(force=True)
+            gupta_voice_clients.pop(guild.id, None)
+            stop_voice_processor(guild.id)
+            state["next_join_roll"] = now + VOICE_AUTONOMY_JOIN_INTERVAL_SECONDS
+            state["empty_since"] = None
+        except Exception as e:
+            print("Autonomous voice leave error:", e)
+
+
+async def gupta_voice_autonomy_task():
+    await client.wait_until_ready()
+
+    while not client.is_closed():
+        for guild in client.guilds:
+            try:
+                await process_gupta_voice_autonomy_for_guild(guild)
+            except Exception as e:
+                print(f"Autonomous voice task error for guild {guild.id}:", e)
+        await asyncio.sleep(VOICE_AUTONOMY_POLL_SECONDS)
+
+
 def should_respond_to_message(message, content_lower=None, rng=None):
     if message is None or getattr(message.author, "bot", False):
         return False
@@ -1787,7 +1908,7 @@ def get_default_personality():
 # ----------------------------
 @client.event
 async def on_ready():
-    global app_commands_synced
+    global app_commands_synced, gupta_voice_autonomy_task_handle
 
     print("AI Bot is online!")
     if not app_commands_synced:
@@ -1798,6 +1919,8 @@ async def on_ready():
         except Exception as e:
             print("App command sync error:", e)
     client.loop.create_task(gupta_ping_task())
+    if gupta_voice_autonomy_task_handle is None or gupta_voice_autonomy_task_handle.done():
+        gupta_voice_autonomy_task_handle = client.loop.create_task(gupta_voice_autonomy_task())
 
 
 async def gupta_ping_task():
