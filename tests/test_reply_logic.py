@@ -1,10 +1,13 @@
+import asyncio
 import importlib.util
 import sys
 import time
 import types
 import unittest
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 # Stub external modules so bot.py can be imported in a lightweight test environment.
 discord_stub = types.ModuleType("discord")
@@ -73,6 +76,21 @@ spec.loader.exec_module(module)
 
 
 class ReplyLogicTests(unittest.TestCase):
+    def test_inside_jokes_rotate_daily_and_remove_number_markers(self):
+        first_day = date(2026, 1, 1)
+        first_sample = module.get_daily_inside_jokes(first_day)
+
+        self.assertEqual(len(first_sample), 20)
+        self.assertEqual(first_sample, module.get_daily_inside_jokes(first_day))
+        self.assertNotEqual(first_sample, module.get_daily_inside_jokes(date(2026, 1, 2)))
+        self.assertIn("Thrombosis", module.INSIDE_JOKES)
+        self.assertIn("I need somebody to talk to meeeeheeeeee", module.INSIDE_JOKES)
+        self.assertTrue(all(not joke.startswith("1 ") and not joke.endswith("1") for joke in module.INSIDE_JOKES))
+
+        personality = module.get_default_personality()
+        self.assertIn("\n".join(module.get_daily_inside_jokes()), personality)
+        self.assertNotIn("{{INSIDE_JOKES}}", personality)
+
     def test_direct_mentions_trigger_reply(self):
         message = SimpleNamespace(
             author=SimpleNamespace(bot=False),
@@ -127,11 +145,64 @@ class ReplyLogicTests(unittest.TestCase):
         self.assertFalse(module.should_respond_to_message(message, "just chatting about random stuff", rng=lambda: 0.07))
 
     def test_specific_gupta_commands_are_detected(self):
+        self.assertEqual(module.get_command_name("!Cmds"), "cmds")
         self.assertEqual(module.get_command_name("!Guptachangeyourmind 5 angry"), "guptachangeyourmind")
         self.assertEqual(module.get_command_name("!Guptaareyouonline"), "guptaareyouonline")
         self.assertEqual(module.get_command_name("!GuptaIloveyou"), "guptailoveyou")
+        self.assertEqual(module.get_command_name("!Whatsonyourmind"), "whatsonyourmind")
         self.assertEqual(module.get_command_name("!S33R"), "s33r")
         self.assertEqual(module.get_command_name("!Punish"), "punish")
+
+    def test_command_help_lists_prefix_and_application_commands(self):
+        help_text = module.build_command_help()
+
+        self.assertIn("!Whatsonyourmind / `/whatsonyourmind`", help_text)
+        self.assertIn("!GEdit <message ID> <text> / `/gedit <message ID> <text>`", help_text)
+        self.assertEqual(len(module.COMMAND_HELP), 18)
+        self.assertLess(len(help_text), 2000)
+        self.assertEqual(len(module.app_command_tree.commands), len(module.COMMAND_HELP))
+
+    def test_displayed_gupta_message_ids_are_normalized(self):
+        self.assertEqual(module.normalize_gupta_message_id("GID0007"), "GID0007")
+        self.assertEqual(module.normalize_gupta_message_id("7"), "GID0007")
+        self.assertIsNone(module.normalize_gupta_message_id("not-an-id"))
+
+    def test_cmds_prefix_command_displays_command_help(self):
+        message = SimpleNamespace(
+            id=777008,
+            author=SimpleNamespace(bot=False),
+            content="!Cmds",
+            guild=SimpleNamespace(id=77),
+            channel=SimpleNamespace(id=10),
+        )
+        replies = []
+
+        async def capture_reply(_message, content):
+            replies.append(content)
+
+        with patch.object(module, "send_gupta_reply", new=capture_reply):
+            asyncio.run(module.on_message(message))
+
+        self.assertEqual(replies, [module.build_command_help()])
+
+    def test_whatsonyourmind_sends_current_daily_jokes(self):
+        message = SimpleNamespace(
+            id=777007,
+            author=SimpleNamespace(bot=False),
+            content="!Whatsonyourmind",
+            guild=SimpleNamespace(id=77),
+            channel=SimpleNamespace(id=10),
+        )
+        replies = []
+
+        async def capture_reply(_message, content):
+            replies.append(content)
+
+        with patch.object(module, "send_gupta_reply", new=capture_reply):
+            asyncio.run(module.on_message(message))
+
+        expected = "Today's inside jokes:\n" + "\n".join(module.get_daily_inside_jokes())
+        self.assertEqual(replies, [expected])
 
     def test_persona_scope_uses_private_channel_or_guild(self):
         private_channel = SimpleNamespace(id=42)

@@ -8,7 +8,9 @@ import tempfile
 import threading
 import time
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 import discord
 try:
     from discord.ext.voice_recv import AudioSink, VoiceRecvClient
@@ -170,7 +172,7 @@ def set_global_personality_override(text, duration_seconds):
 
 
 def get_personality_for_guild(guild_id=None):
-    system_personality = PERSONALITY
+    system_personality = get_default_personality()
     global_entry = gupta_global_personality_override
     if global_entry and global_entry.get("expires_at", 0) > time.time():
         override_text = global_entry.get("text")
@@ -185,7 +187,7 @@ def get_personality_for_guild(guild_id=None):
             if override_text:
                 override_text = re.sub(r"uwu", "", override_text, flags=re.IGNORECASE)
                 system_personality = (
-                    f"{PERSONALITY}\n\n"
+                    f"{get_default_personality()}\n\n"
                     "Active persona instructions take precedence over any conflicting default personality rules.\n"
                     f"{override_text}"
                 )
@@ -197,6 +199,94 @@ def get_conversation_scope_id(guild, channel):
     if guild is not None:
         return guild.id
     return getattr(channel, "id", None)
+
+
+COMMAND_HELP = [
+    ("Cmds", "cmds", "Lists all commands and descriptions."),
+    ("Whatsonyourmind", "whatsonyourmind", "Shows Gupta's 20 inside-joke references for today."),
+    ("Gupta [message]", "gupta [prompt]", "Ask Gupta to respond."),
+    ("Meow", "meow", "Switches Gupta to the meow persona for 30 minutes."),
+    ("GuptaShutup", "guptashutup", "Makes Gupta quiet for 2 hours."),
+    ("GuptaIloveyou", "guptailoveyou", "Lets Gupta speak again."),
+    ("S33R", "s33r", "Starts the five-minute Seer persona (MrLeave only)."),
+    ("Punish [context]", "punish [context]", "Makes Gupta apologize for recent behavior."),
+    ("MimicGupta <text>", "mimicgupta <text>", "Posts your text as a Gupta message."),
+    ("GuptaAreYouOnline", "guptaareyouonline", "Checks whether Gupta is online."),
+    ("GVC <channel>", "gvc <channel>", "Joins a server voice channel and listens."),
+    ("GuptaStatus", "guptastatus", "Shows Gupta's server voice connection status."),
+    ("GuptaNoOneWantsYouHere <channel>", "guptanoonewantsyouhere <channel>", "Leaves a server voice channel."),
+    ("GuptaSpeak <tag>", "guptaspeak <tag>", "Plays a tagged sound in your server voice channel."),
+    ("GID (reply)", "gid <message ID>", "Shows the ID for a tracked Gupta message."),
+    ("GDel <message ID>", "gdel <message ID>", "Deletes a tracked Gupta message."),
+    ("GEdit <message ID> <text>", "gedit <message ID> <text>", "Edits a tracked Gupta message."),
+    ("GuptaChangeYourMind <message ID> <emotion>", "guptachangeyourmind <message ID> <emotion>", "Rewrites a tracked Gupta message with an emotion."),
+]
+
+
+def build_command_help():
+    lines = [f"!{prefix} / `/{slash}` - {description}" for prefix, slash, description in COMMAND_HELP]
+    return "Gupta commands:\n" + "\n".join(lines)
+
+
+def register_dm_app_command(name, description):
+    def decorator(callback):
+        callback = discord.app_commands.allowed_installs(guilds=True, users=True)(callback)
+        callback = discord.app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)(callback)
+        return app_command_tree.command(name=name, description=description)(callback)
+
+    return decorator
+
+
+async def send_app_command_reply(interaction, content, *, ephemeral=False):
+    allowed_mentions = discord.AllowedMentions.none()
+    if interaction.response.is_done():
+        sent_message = await interaction.followup.send(
+            content,
+            allowed_mentions=allowed_mentions,
+            ephemeral=ephemeral,
+            wait=True,
+        )
+    else:
+        await interaction.response.send_message(
+            content,
+            allowed_mentions=allowed_mentions,
+            ephemeral=ephemeral,
+        )
+        sent_message = await interaction.original_response()
+
+    if not ephemeral:
+        await track_gupta_message(sent_message)
+    return sent_message
+
+
+class InteractionChannelAdapter:
+    def __init__(self, interaction):
+        self.interaction = interaction
+        self.id = getattr(interaction.channel, "id", None)
+
+    async def send(self, content, **kwargs):
+        interaction = self.interaction
+        allowed_mentions = discord.AllowedMentions.none()
+        if interaction.response.is_done():
+            return await interaction.followup.send(
+                content,
+                allowed_mentions=allowed_mentions,
+                wait=True,
+            )
+
+        await interaction.response.send_message(content, allowed_mentions=allowed_mentions)
+        return await interaction.original_response()
+
+
+def make_interaction_message(interaction):
+    return SimpleNamespace(
+        id=getattr(interaction, "id", None),
+        guild=interaction.guild,
+        author=interaction.user,
+        channel=InteractionChannelAdapter(interaction),
+        content="",
+        reference=None,
+    )
 
 
 @app_command_tree.command(name="gupta", description="Ask Gupta to say something.")
@@ -243,6 +333,162 @@ async def meow_app_command(interaction):
         allowed_mentions=discord.AllowedMentions.none(),
     )
     await track_gupta_message(await interaction.original_response())
+
+
+@register_dm_app_command("cmds", "List Gupta's commands.")
+async def cmds_app_command(interaction):
+    await send_app_command_reply(interaction, build_command_help())
+
+
+@register_dm_app_command("whatsonyourmind", "Show today's inside-joke references.")
+async def whatsonyourmind_app_command(interaction):
+    jokes = "\n".join(get_daily_inside_jokes())
+    await send_app_command_reply(interaction, f"Today's inside jokes:\n{jokes}")
+
+
+@register_dm_app_command("guptashutup", "Make Gupta quiet for 2 hours.")
+async def guptashutup_app_command(interaction):
+    scope_id = get_conversation_scope_id(interaction.guild, interaction.channel)
+    set_gupta_shutup(scope_id, duration_seconds=60 * 60 * 2)
+    await send_app_command_reply(interaction, "Fine, I'll be quiet for 2 hours. Use /guptailoveyou if you want me to speak.")
+
+
+@register_dm_app_command("guptailoveyou", "Let Gupta speak again.")
+async def guptailoveyou_app_command(interaction):
+    scope_id = get_conversation_scope_id(interaction.guild, interaction.channel)
+    gupta_shutup_until.pop(scope_id, None)
+    await send_app_command_reply(interaction, "I love you too, I'm allowed to speak again.")
+
+
+@register_dm_app_command("s33r", "Start the five-minute Seer persona.")
+async def s33r_app_command(interaction):
+    if getattr(interaction.user, "name", "").casefold() != "mrleave":
+        await send_app_command_reply(interaction, "Can you seer?")
+        return
+
+    seer_personality = (
+        "For the next five minutes, speak as a solemn prophet foretelling the end of the world. "
+        "Write in perfect, grammatically correct English, with clear and complete sentences. "
+        "Use exactly one sentence in every response and always mention 'The Great'. "
+        "The Great is a mysterious, world-ending event; never explain what it is or give specifics. "
+        "Speak in an archaic, prophetic register, with ominous warnings and vivid but restrained imagery. "
+        "Do not use Gupta's usual casual voice, slang, typos, or poor grammar."
+    )
+    override = set_global_personality_override(seer_personality, duration_seconds=5 * 60)
+    asyncio.create_task(expire_seer_personality(override))
+    scope_id = get_conversation_scope_id(interaction.guild, interaction.channel)
+    await interaction.response.defer()
+    reply = await client.loop.run_in_executor(
+        None,
+        lambda: get_ai_response("Respond as the seer to the one who summoned you.", guild_id=scope_id),
+    )
+    await send_app_command_reply(interaction, reply)
+
+
+@register_dm_app_command("punish", "Make Gupta apologize for recent behavior.")
+async def punish_app_command(interaction, context: str = ""):
+    app_message = make_interaction_message(interaction)
+    prompt = build_punishment_prompt(app_message)
+    if context.strip():
+        prompt = f"The user says this is what you should apologize for: {context.strip()}\n{prompt}"
+    scope_id = get_conversation_scope_id(interaction.guild, interaction.channel)
+    await interaction.response.defer()
+    reply = await client.loop.run_in_executor(None, lambda: get_ai_response(prompt, guild_id=scope_id))
+    await send_app_command_reply(interaction, reply)
+
+
+@register_dm_app_command("mimicgupta", "Post text as a Gupta message.")
+async def mimicgupta_app_command(interaction, text: str):
+    await send_app_command_reply(interaction, text)
+
+
+@register_dm_app_command("guptaareyouonline", "Check whether Gupta is online.")
+async def guptaareyouonline_app_command(interaction):
+    await send_app_command_reply(interaction, "Gupta is online")
+
+
+@register_dm_app_command("gvc", "Join a server voice channel and listen.")
+async def gvc_app_command(interaction, channel_name: str):
+    await join_voice_channel_for_message(make_interaction_message(interaction), channel_name)
+
+
+@register_dm_app_command("guptastatus", "Show Gupta's server voice connection status.")
+async def guptastatus_app_command(interaction):
+    guild = interaction.guild
+    voice_client = gupta_voice_clients.get(guild.id) if guild else None
+    if voice_client is None or not getattr(voice_client, "is_connected", lambda: False)():
+        await send_app_command_reply(interaction, "I am not in a server voice channel right now.")
+        return
+
+    channel = getattr(voice_client, "channel", None)
+    listening = getattr(voice_client, "is_listening", lambda: False)()
+    processor_state = "has processor" if get_voice_processor(guild.id) else "no processor"
+    client_type = type(voice_client).__name__
+    state = "listening" if listening else "connected but not listening"
+    reply = f"I am in {channel.name if channel else 'a voice channel'} ({client_type}) and {state}. {processor_state}."
+    await send_app_command_reply(interaction, reply)
+
+
+@register_dm_app_command("guptanoonewantsyouhere", "Leave a server voice channel.")
+async def guptanoonewantsyouhere_app_command(interaction, channel_name: str):
+    await leave_voice_channel_for_message(make_interaction_message(interaction), channel_name)
+
+
+@register_dm_app_command("guptaspeak", "Play a tagged sound in your server voice channel.")
+async def guptaspeak_app_command(interaction, sound_id: str):
+    await play_gupta_speak_sound(make_interaction_message(interaction), sound_id)
+
+
+def normalize_gupta_message_id(message_id):
+    match = re.fullmatch(r"(?:GID)?\s*(\d+)", str(message_id or "").strip(), re.IGNORECASE)
+    return format_gupta_message_id(int(match.group(1))) if match else None
+
+
+@register_dm_app_command("gid", "Show the ID for a tracked Gupta message.")
+async def gid_app_command(interaction, message_id: str = ""):
+    normalized_id = normalize_gupta_message_id(message_id)
+    if normalized_id is None:
+        await send_app_command_reply(interaction, "Enter a Gupta message ID, such as GID0001.", ephemeral=True)
+        return
+    if normalized_id not in gupta_message_lookup:
+        await send_app_command_reply(interaction, f"I do not have a Gupta message with ID {normalized_id}.", ephemeral=True)
+        return
+    await send_app_command_reply(interaction, f"That Gupta message ID is {normalized_id}", ephemeral=True)
+
+
+@register_dm_app_command("gdel", "Delete a tracked Gupta message.")
+async def gdel_app_command(interaction, message_id: str):
+    normalized_id = normalize_gupta_message_id(message_id)
+    target_message = gupta_message_lookup.get(normalized_id) if normalized_id else None
+    if target_message is None:
+        await send_app_command_reply(interaction, "I could not find that tracked Gupta message.", ephemeral=True)
+        return
+    await target_message.delete()
+    gupta_message_lookup.pop(normalized_id, None)
+    await send_app_command_reply(interaction, f"Deleted Gupta message {normalized_id}.", ephemeral=True)
+
+
+@register_dm_app_command("gedit", "Edit a tracked Gupta message.")
+async def gedit_app_command(interaction, message_id: str, text: str):
+    normalized_id = normalize_gupta_message_id(message_id)
+    target_message = gupta_message_lookup.get(normalized_id) if normalized_id else None
+    if target_message is None:
+        await send_app_command_reply(interaction, "I could not find that tracked Gupta message.", ephemeral=True)
+        return
+    await target_message.edit(content=text)
+    await send_app_command_reply(interaction, f"Edited Gupta message {normalized_id}.", ephemeral=True)
+
+
+@register_dm_app_command("guptachangeyourmind", "Rewrite a tracked Gupta message with an emotion.")
+async def guptachangeyourmind_app_command(interaction, message_id: str, emotion: str):
+    normalized_id = normalize_gupta_message_id(message_id)
+    target_message = gupta_message_lookup.get(normalized_id) if normalized_id else None
+    if target_message is None:
+        await send_app_command_reply(interaction, "I could not find that tracked Gupta message.", ephemeral=True)
+        return
+    await target_message.edit(content=rewrite_message_for_emotion(target_message.content, emotion))
+    await send_app_command_reply(interaction, f"Changed Gupta message {normalized_id} to sound {emotion}.", ephemeral=True)
+
 
 WHISPER_MODEL = "whisper-1"
 MAX_USER_AUDIO_SECONDS = 30
@@ -1237,6 +1483,265 @@ def rewrite_message_for_emotion(text, emotion):
 last_response_time = 0
 COOLDOWN = 20  # 20 seconds
 
+INSIDE_JOKES = [
+    re.sub(r"^1\s+|(?:\s+)?1$", "", joke.strip())
+    for joke in """
+Jordy
+Eddy
+1 Thrombosis
+I need somebody to talk to meeeeheeeeee1
+Nooooo
+1 Go over there
+1 Your so mean
+1 Gang signs Gang signs gang signs 1
+Joshua’s older cousin
+Older John
+Dandies world
+Why are you so mean
+1 Quartecirabs83
+Incedental6
+That’s cute
+1 Kimberly
+Kimberly units
+Baby in the bush
+Jaden ke
+Joshua
+1 Testicular thrombosis
+Chuffy
+God of magma
+1 Chuffy in the backseat
+Joshua walker
+Charles walker
+Naga babies
+Naga
+1 I just bought more land in the metaverse
+1 WATCH THE FUCKING MOVIE
+Maya
+Toru
+Mrleave
+What is your problem
+deltarune
+Battle for dream island Danny
+Phalcon
+1 Carousel fish
+Buddha
+Gouda
+Pray to the (gouda/buddha) before you eat
+Gesepe
+Josh
+Psycho teddy
+Forsaken
+Driving in my car right after a beer
+1 Non-binary jokes (exclusively related to binary code) Best friends!
+1 Swim camp
+Musu: bo
+dad: sleep
+Put me back in twelfth grade
+Your grounded
+Fufu and egusi
+Putola
+Chinquana
+Penelope
+I’m sorry for drinking your starry
+Dad showing the clock and art and figurine
+Vrchat
+Orca
+Pufferphich
+Tiger_the_fish
+Nice mode/evil mode
+Your little program guy ™️
+The n word
+68
+Cookies and cream
+Bahn mi
+_ is a _ from_
+Chai
+Kirstelnat
+Elyssa
+Lorfongafergus
+Raya
+Chundle blocks
+Evil Chundle blocks
+Governor of Mozambique
+MozamLive
+Vahan
+Chunligyatzamnboing
+Providence of Brescia Italy
+How to properly finger your butt
+This artist is talented
+Discordia
+Game server
+Half of my heart is in 🇨🇺
+Administrator
+Ev apology
+Jordyl
+Learners of jordyl
+Adrian
+Si camera q
+Sandwhich news
+Jordy tapes
+Chinquana white
+Putola black
+Eagle ridge
+The temple
+Mr helke gaming
+Mr Kraft gaming
+Ian
+Your so cute
+Wanna be besties
+Goodbye my loser back to the lobby
+Nigaboy
+Orca evolution
+Slim Jim won’t reply
+@Idksterling
+Damn is 🤣🎉
+Quesidilla
+Dylan
+Emily
+The fam Danny
+Obamium
+Danny devito
+Opisthename
+Gibblet
+Apt apt
+Depas
+Capid and friends
+Mii
+Hello
+Hi
+Hahaha
+Riveredge
+Glitch
+Talking tom
+Talking tom glitch
+Mozambique breakfast platter
+Day on hod
+Day two Mozambique
+T
+Foxy
+Damien
+Monstermax
+You play with too much girly poop
+Fergus
+Fergus pickaxe
+Fergus falls
+King fergus
+Zepito
+Why arnt you in school
+Ass size create now
+Boob size create now
+Margulas
+Jordy steak house
+Jordy bar and steak house
+Bacteria in your sandwhich
+Tobias tofu
+Kysh
+Cutecookiegaming
+Sleep!!!!!
+Dingdong I know you can hear me
+Pov giờ
+Gio
+Gupta
+Dante
+Gupta truck
+Thank you
+Gupta flying through the air
+Mr Fassbender
+Why these nagas going broke to get your
+Izzy
+Darius bell pepper
+Vahan lore
+That’s an improvement
+Gorilla points
+Swimmers (A drink)
+Propel (Another drink)
+I wanna get 10 seconds
+When bro puts his schlong on the table
+Davin
+Thatonereallycoolaviator123
+Chanproneth prantha
+Are you ok?
+The door
+The spore
+The magma
+El puerta
+Baby Zimbi
+Floating sword
+Glitchcraft
+Where did bro go… yo…YO!
+Kingdom of Cambodia
+Sigma boy
+Learners of jordyl
+Kingdom of Cambodia scoreboard
+Orange chicken
+Burnsville highschool
+R3 is heavy melee atks in ps5 ty guys
+Dj lil fart
+Baby Zimbi! Awwww
+So cute
+Minecraft
+You gotta do it like this/ No you gotta do it like this
+Baby Zimbi introduction
+Del the funky homosexual
+Phalcon fooled the internet
+El school
+El field trip
+El nothin
+Asymmetrical glizzards
+Magma preacher
+Persian Market
+Watermelon
+This is so water melon
+This is so [insert fruit]
+Potnuse
+Doggobutt
+Scp anomaly breach 2
+Mr shaas
+Zookie
+Zukariyo
+Zukariyo hearts
+Call
+Why are veggies so good?
+Flying cow
+Shut the chips
+Killer clowns from 2017
+Warframe
+Emberframe
+Ember
+Wanna play warframe 2?
+People at my school? Awful
+57
+Chillet
+Runa
+Runa Stillwell
+Furry and hooman military school
+Alyssa
+Sanny Deam Eex
+Jarles
+Im out
+Yep I’m out
+Davin I’m out 1.3 seconds
+I’m in 2.6 seconds
+Zupta
+Poopta
+General Zupta
+Flying phone
+Chicken tender in the trampoline
+Rascal ate the phone
+Bear 5
+PaulTuhmer Toru
+Bteoarru 5
+""".splitlines()
+    if joke.strip()
+]
+
+
+def get_daily_inside_jokes(current_date=None):
+    if current_date is None:
+        current_date = datetime.now(timezone.utc).date()
+    return random.Random(current_date.isoformat()).sample(INSIDE_JOKES, 20)
+
+
 PERSONALITY = """
 You are a real person named Gupta. Your full name is Gupta S Chinquana
 
@@ -1251,26 +1756,7 @@ Personality:
 - You have limited knowledge like an eighth grader.
 - You do not spell big words correctly.
 - You enjoy references and use words from the following list as part of your vocabulary.
-Jordy
-Eddy
-I need somebody to talk to meeeeheeeeee1
-Nooooo
-Go over there
-Your so mean
-Gang signs Gang signs gang signs
-Joshua’s older cousin
-Dandies world
-Why are you so mean
-Quartecirabs83
-That’s cute
-Kimberly units
-Baby in the bush
-God of magma
-Chuffy in the backseat
-Naga babies
-I just bought more land in the metaverse
-WATCH THE FUCKING MOVIE
-Battle for dream island Danny
+{{INSIDE_JOKES}}
 
 
 You also enjoy references to JJK, JJBA, Warframe, and Helldivers 2.
@@ -1291,6 +1777,10 @@ Important:
 - Do not use emojis AT ALL
 - When swearing do not censor it in any way. Just say the word.
 """
+
+
+def get_default_personality():
+    return PERSONALITY.replace("{{INSIDE_JOKES}}", "\n".join(get_daily_inside_jokes()))
 
 # ----------------------------
 # EVENTS
@@ -1419,6 +1909,15 @@ async def on_message(message):
         getattr(message, "channel", None),
     )
     command_name = get_command_name(content)
+
+    if command_name == "cmds":
+        await send_gupta_reply(message, build_command_help())
+        return
+
+    if command_name == "whatsonyourmind":
+        jokes = "\n".join(get_daily_inside_jokes())
+        await send_gupta_reply(message, f"Today's inside jokes:\n{jokes}")
+        return
 
     if command_name == "guptashutup":
         try:
@@ -1587,10 +2086,10 @@ async def on_message(message):
             print("Error:", e)
         return
 
-    gdel_match = re.match(r"^!gdel\s*(?P<id>\d+)$", content, re.IGNORECASE)
+    gdel_match = re.match(r"^!gdel\s*(?P<id>(?:GID)?\d+)$", content, re.IGNORECASE)
     if gdel_match:
         try:
-            message_id = f"{int(gdel_match.group('id')):04d}"
+            message_id = normalize_gupta_message_id(gdel_match.group("id"))
             target_message = gupta_message_lookup.get(message_id)
             if target_message is None:
                 await send_gupta_reply(message, f"I do not have a Gupta message with ID {message_id}.")
@@ -1604,10 +2103,10 @@ async def on_message(message):
             await send_gupta_reply(message, "I could not delete that Gupta message.")
         return
 
-    gedit_match = re.match(r"^!gedit\s*(?P<id>\d+)\s*(?P<text>.*)$", content, re.IGNORECASE)
+    gedit_match = re.match(r"^!gedit\s*(?P<id>(?:GID)?\d+)\s*(?P<text>.*)$", content, re.IGNORECASE)
     if gedit_match:
         try:
-            message_id = f"{int(gedit_match.group('id')):04d}"
+            message_id = normalize_gupta_message_id(gedit_match.group("id"))
             target_message = gupta_message_lookup.get(message_id)
             if target_message is None:
                 await send_gupta_reply(message, f"I do not have a Gupta message with ID {message_id}.")
@@ -1626,13 +2125,13 @@ async def on_message(message):
         return
 
     gupta_change_match = re.match(
-        r"^!guptachangeyourmind\s*(?P<id>\d+)\s*(?P<emotion>.*)$",
+        r"^!guptachangeyourmind\s*(?P<id>(?:GID)?\d+)\s*(?P<emotion>.*)$",
         content,
         re.IGNORECASE,
     )
     if gupta_change_match and command_name == "guptachangeyourmind":
         try:
-            message_id = f"{int(gupta_change_match.group('id')):04d}"
+            message_id = normalize_gupta_message_id(gupta_change_match.group("id"))
             target_message = gupta_message_lookup.get(message_id)
             if target_message is None:
                 await send_gupta_reply(message, f"I do not have a Gupta message with ID {message_id}.")
